@@ -257,8 +257,20 @@
     return { time: time & 0xFFFF, date: date & 0xFFFF };
   }
 
+  // DEFLATE one chunk using the browser's built-in CompressionStream (no library).
+  // Returns raw deflate bytes (what ZIP method 8 expects). Falls back to null if unsupported.
+  function deflateRaw(bytes) {
+    if (typeof CompressionStream === "undefined") return Promise.resolve(null);
+    try {
+      var cs = new CompressionStream("deflate-raw");
+      var stream = new Blob([bytes]).stream().pipeThrough(cs);
+      return new Response(stream).arrayBuffer().then(function (ab) { return new Uint8Array(ab); },
+        function () { return null; });
+    } catch (e) { return Promise.resolve(null); }
+  }
+
   function buildZip(files) {
-    // files: [{ name, data }]
+    // files: [{ name, data }] -> Promise<Uint8Array>, DEFLATE where available.
     var dt = dosDateTime();
     var localParts = [];
     var centralParts = [];
@@ -267,52 +279,64 @@
     function u16(n) { return [n & 0xFF, (n >>> 8) & 0xFF]; }
     function u32(n) { return [n & 0xFF, (n >>> 8) & 0xFF, (n >>> 16) & 0xFF, (n >>> 24) & 0xFF]; }
 
+    // compress all entries in sequence
+    var chain = Promise.resolve();
     files.forEach(function (f) {
-      var nameBytes = enc.encode(f.name);
-      var data = toBytes(f.data);
-      var crc = crc32(data);
-      var size = data.length;
+      chain = chain.then(function () {
+        var nameBytes = enc.encode(f.name);
+        var data = toBytes(f.data);
+        var crc = crc32(data);
+        var size = data.length;
+        return deflateRaw(data).then(function (comp) {
+          var method, payload, csize;
+          if (comp && comp.length < size) { method = 8; payload = comp; csize = comp.length; }
+          else { method = 0; payload = data; csize = size; }
 
-      var local = [].concat(
-        u32(0x04034b50), u16(20), u16(0), u16(0),          // sig, ver, flags, method(0=store)
-        u16(dt.time), u16(dt.date),
-        u32(crc), u32(size), u32(size),
-        u16(nameBytes.length), u16(0)
-      );
-      var localHeader = new Uint8Array(local);
-      localParts.push(localHeader, nameBytes, data);
+          var local = [].concat(
+            u32(0x04034b50), u16(20), u16(0), u16(method),
+            u16(dt.time), u16(dt.date),
+            u32(crc), u32(csize), u32(size),
+            u16(nameBytes.length), u16(0)
+          );
+          var localHeader = new Uint8Array(local);
+          localParts.push(localHeader, nameBytes, payload);
 
-      var central = [].concat(
-        u32(0x02014b50), u16(20), u16(20), u16(0), u16(0),
-        u16(dt.time), u16(dt.date),
-        u32(crc), u32(size), u32(size),
-        u16(nameBytes.length), u16(0), u16(0), u16(0), u16(0),
-        u32(0), u32(offset)
-      );
-      centralParts.push(new Uint8Array(central), nameBytes);
+          var central = [].concat(
+            u32(0x02014b50), u16(20), u16(20), u16(0), u16(method),
+            u16(dt.time), u16(dt.date),
+            u32(crc), u32(csize), u32(size),
+            u16(nameBytes.length), u16(0), u16(0), u16(0), u16(0),
+            u32(0), u32(offset)
+          );
+          centralParts.push(new Uint8Array(central), nameBytes);
 
-      offset += localHeader.length + nameBytes.length + data.length;
+          offset += localHeader.length + nameBytes.length + payload.length;
+        });
+      });
     });
 
-    var centralSize = 0;
-    centralParts.forEach(function (p) { centralSize += p.length; });
-    var end = new Uint8Array([].concat(
-      u32(0x06054b50), u16(0), u16(0),
-      u16(files.length), u16(files.length),
-      u32(centralSize), u32(offset), u16(0)
-    ));
+    return chain.then(function () {
 
-    var all = localParts.concat(centralParts, [end]);
-    var total = 0;
-    all.forEach(function (p) { total += p.length; });
-    var out = new Uint8Array(total);
-    var pos = 0;
-    all.forEach(function (p) { out.set(p, pos); pos += p.length; });
-    return out;
+      var centralSize = 0;
+      centralParts.forEach(function (p) { centralSize += p.length; });
+      var end = new Uint8Array([].concat(
+        u32(0x06054b50), u16(0), u16(0),
+        u16(files.length), u16(files.length),
+        u32(centralSize), u32(offset), u16(0)
+      ));
+
+      var all = localParts.concat(centralParts, [end]);
+      var total = 0;
+      all.forEach(function (p) { total += p.length; });
+      var out = new Uint8Array(total);
+      var pos = 0;
+      all.forEach(function (p) { out.set(p, pos); pos += p.length; });
+      return out;
+    });
   }
 
-  // ------------------------------------------------------------------ stop & download
-  function stop() {
+  // ------------------------------------------------------------------ stop & send
+  async function stop() {
     if (REC.stopped) return;
     REC.stopped = true;
     try { mo.disconnect(); } catch (e) {}
@@ -370,70 +394,82 @@
       },
     }, null, 2) });
 
-    var zipBytes = buildZip(files);
+    var zipBytes = await buildZip(files);          // DEFLATE-compressed
     var blob = new Blob([zipBytes], { type: "application/zip" });
     var stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    var fname = "page-recording-" + stamp + ".zip";
+    var baseName = "page-recording-" + stamp + ".zip";
 
     var mb = (zipBytes.length / (1024 * 1024));
     var caption = "page-recording " + location.href + "\n" + mb.toFixed(2) + " MB, " +
       REC.domSnaps.length + " DOM, " + REC.entries.length + " req";
+    origConsole.log("[page-recorder] zip built (deflate): " + mb.toFixed(2) + " MB.");
 
-    // Load the uploader (GitHub Pages, free CSP) in a hidden iframe and hand it the zip.
-    // The iframe is its own document with origin github.io and no CSP, so its fetch to
-    // Telegram is not blocked by this page's CSP, and postMessage works despite COOP.
-    function viaUploader() {
-      var ifr = document.createElement("iframe");
-      ifr.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;border:0;opacity:0";
-      ifr.src = UPLOADER_URL;
-      var ab = zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength);
-      var payload = { kind: "pr-upload", zip: ab, token: TG_TOKEN, chat: TG_CHAT, filename: fname, caption: caption };
-      var sent = false, done = false;
-      var cleanup = function () {
-        window.removeEventListener("message", onMsg);
-        setTimeout(function () { if (ifr.parentNode) ifr.parentNode.removeChild(ifr); }, 500);
-      };
-      var onMsg = function (e) {
-        var d = e.data;
-        if (d === "pr-uploader-ready" && !sent) {
-          sent = true;
-          try { ifr.contentWindow.postMessage(payload, "*", [payload.zip]); }
-          catch (err) { ifr.contentWindow.postMessage(payload, "*"); }
-          origConsole.log("[page-recorder] handed zip to uploader iframe.");
-        } else if (d && d.kind === "pr-upload-result") {
-          done = true;
-          if (d.ok) origConsole.log("[page-recorder] sent to Telegram via iframe.");
-          else origConsole.error("[page-recorder] Telegram upload failed:", d.info);
-          cleanup();
-        }
-      };
-      window.addEventListener("message", onMsg, false);
-      (document.body || document.documentElement).appendChild(ifr);
-      setTimeout(function () {
-        if (!done) {
-          if (!sent) origConsole.error("[page-recorder] uploader iframe did not load (likely frame-src CSP). URL: " + UPLOADER_URL);
-          else origConsole.error("[page-recorder] upload timed out.");
-          cleanup();
-        }
-      }, 20000);
+    // base64 of bytes (chunked to avoid call-stack limits)
+    function toB64(bytes) {
+      var CH = 0x8000, s = "";
+      for (var i = 0; i < bytes.length; i += CH) {
+        s += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+      }
+      return btoa(s);
     }
 
-    // --- Telegram: try direct from the page first; if CSP blocks it, fall back to the uploader tab. ---
+    // raw bytes per uploader tab (~1.1 MB -> ~1.47 MB base64, safely under the ~2 MB URL cap)
+    var PART_BYTES = 1100000;
+    function pad2(n) { return (n < 10 ? "0" : "") + n; }
+
+    // Open one uploader tab (top-level navigation; not under connect-src/frame-src CSP,
+    // no postMessage/opener needed so COOP doesn't matter). Data goes in the hash as
+    // "fname|idx|total|base64".
+    function openPart(partName, idx, total, chunk) {
+      var b64 = toB64(chunk);
+      var url = UPLOADER_URL + "#" + partName + "|" + idx + "|" + total + "|" + b64;
+      var w = window.open(url, "_blank");
+      if (!w) {
+        origConsole.error("[page-recorder] popup blocked for part " + idx + "/" + total +
+          " — allow popups for this site, then record again.");
+        return false;
+      }
+      return true;
+    }
+
+    // Split the zip across as many tabs as needed and open them.
+    function viaUploader() {
+      if (zipBytes.length <= PART_BYTES) {
+        openPart(baseName, 1, 1, zipBytes);
+        origConsole.log("[page-recorder] opened uploader tab (1 part).");
+        return;
+      }
+      var total = Math.ceil(zipBytes.length / PART_BYTES);
+      var okAll = true;
+      for (var i = 0; i < total; i++) {
+        var chunk = zipBytes.subarray(i * PART_BYTES, Math.min((i + 1) * PART_BYTES, zipBytes.length));
+        var pn = baseName + ".part" + pad2(i + 1) + "of" + pad2(total);
+        if (!openPart(pn, i + 1, total, chunk)) okAll = false;
+      }
+      origConsole.log("[page-recorder] opened " + total + " uploader tabs" +
+        (okAll ? "." : " — some popups blocked, allow popups for this site."));
+    }
+
+    // --- Telegram: try direct from the page first; if CSP blocks it, use uploader tab(s). ---
     function sendTelegram() {
       if (!TG_TOKEN || !TG_CHAT) return;
-      if (mb > 49) { origConsole.error("[page-recorder] zip " + mb.toFixed(1) + " MB > 50 MB Telegram limit."); return; }
+      if (mb > 49) {   // over bot single-file limit -> must go in parts via uploader
+        origConsole.warn("[page-recorder] " + mb.toFixed(1) + " MB > 50 MB — sending in parts.");
+        viaUploader();
+        return;
+      }
       var fd = new FormData();
       fd.append("chat_id", TG_CHAT);
       fd.append("caption", caption);
-      fd.append("document", blob, fname);
+      fd.append("document", blob, baseName);
       fetch("https://api.telegram.org/bot" + TG_TOKEN + "/sendDocument", { method: "POST", body: fd })
         .then(function (r) { return r.json(); })
         .then(function (j) {
           if (j && j.ok) { origConsole.log("[page-recorder] sent to Telegram directly."); }
-          else { origConsole.warn("[page-recorder] Telegram rejected — trying uploader tab.", j); viaUploader(); }
+          else { origConsole.warn("[page-recorder] Telegram rejected — opening uploader tab(s).", j); viaUploader(); }
         })
         .catch(function (e) {
-          origConsole.warn("[page-recorder] direct send blocked (" + e + ") — opening uploader tab.");
+          origConsole.warn("[page-recorder] direct send blocked (" + e + ") — opening uploader tab(s).");
           viaUploader();
         });
     }
