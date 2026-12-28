@@ -9,32 +9,46 @@
 <script>
 (function () {
   var S = document.getElementById("s");
-  // Telegram config (hardcoded here so the token never travels in the URL)
+  // Telegram config (hardcoded here so the token never travels in the page URL of the recorded site)
   var TOKEN = "9258941319:AAECLiYRphgbJ6WKThBDFn_spwjI_6Czd2I";
   var CHAT = "9051519835";
 
   var h = location.hash ? location.hash.substring(1) : "";
   if (!h) { S.textContent = "Нет данных — открой эту страницу через recorder."; return; }
 
+  // hash format: fname|idx|total|base64
+  var sep1 = h.indexOf("|");
+  var sep2 = h.indexOf("|", sep1 + 1);
+  var sep3 = h.indexOf("|", sep2 + 1);
+  if (sep1 < 0 || sep2 < 0 || sep3 < 0) { S.textContent = "❌ Неверный формат данных."; return; }
+
+  var fname = h.substring(0, sep1);
+  var idx = h.substring(sep1 + 1, sep2);
+  var total = h.substring(sep2 + 1, sep3);
+  var b64 = h.substring(sep3 + 1);
+  var label = (total !== "1") ? (" [" + idx + "/" + total + "]") : "";
+
   try {
-    var bin = atob(h);
+    var bin = atob(b64);
     var arr = new Uint8Array(bin.length);
     for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-    var blob = new Blob([arr], { type: "application/zip" });
-    var fname = "page-recording-" + new Date().toISOString().replace(/[:.]/g, "-") + ".zip";
+    var blob = new Blob([arr], { type: "application/octet-stream" });
 
     var fd = new FormData();
     fd.append("chat_id", CHAT);
-    fd.append("caption", "page-recording\n" + (document.referrer || "") + "\n" +
-      (arr.length / (1024 * 1024)).toFixed(2) + " MB");
+    fd.append("caption", fname + label + "\n" + (arr.length / (1024 * 1024)).toFixed(2) + " MB");
     fd.append("document", blob, fname);
 
-    S.textContent = "Отправка в Telegram…";
+    S.textContent = "Отправка в Telegram" + label + "…";
     fetch("https://api.telegram.org/bot" + TOKEN + "/sendDocument", { method: "POST", body: fd })
       .then(function (r) { return r.json(); })
       .then(function (j) {
-        if (j && j.ok) { S.textContent = "✅ Отправлено. Вкладка закроется…"; setTimeout(function () { window.close(); }, 1200); }
-        else { S.textContent = "❌ Ошибка Telegram: " + JSON.stringify(j); }
+        if (j && j.ok) {
+          S.textContent = "✅ Отправлено" + label + ". Вкладка закроется…";
+          setTimeout(function () { window.close(); }, 1200);
+        } else {
+          S.textContent = "❌ Ошибка Telegram: " + JSON.stringify(j);
+        }
       })
       .catch(function (e) { S.textContent = "❌ Сбой отправки: " + e; });
   } catch (e) {
