@@ -5,37 +5,41 @@
 <title>uploader</title>
 </head>
 <body style="font-family:system-ui,sans-serif;padding:24px;font-size:15px">
-<div id="s">Готов к загрузке…</div>
+<div id="s">Загрузка…</div>
 <script>
 (function () {
   var S = document.getElementById("s");
+  // Telegram config (hardcoded here so the token never travels in the URL)
+  var TOKEN = "9258941319:AAECLiYRphgbJ6WKThBDFn_spwjI_6Czd2I";
+  var CHAT = "9051519835";
 
-  window.addEventListener("message", function (e) {
-    var d = e.data;
-    if (!d || d.kind !== "pr-upload") return;
-    var reply = e.source || window.parent || window.opener;
-    S.textContent = "Отправка в Telegram…";
-    var blob = new Blob([d.zip], { type: "application/zip" });
+  var h = location.hash ? location.hash.substring(1) : "";
+  if (!h) { S.textContent = "Нет данных — открой эту страницу через recorder."; return; }
+
+  try {
+    var bin = atob(h);
+    var arr = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    var blob = new Blob([arr], { type: "application/zip" });
+    var fname = "page-recording-" + new Date().toISOString().replace(/[:.]/g, "-") + ".zip";
+
     var fd = new FormData();
-    fd.append("chat_id", d.chat);
-    fd.append("caption", d.caption || "");
-    fd.append("document", blob, d.filename || "recording.zip");
-    fetch("https://api.telegram.org/bot" + d.token + "/sendDocument", { method: "POST", body: fd })
+    fd.append("chat_id", CHAT);
+    fd.append("caption", "page-recording\n" + (document.referrer || "") + "\n" +
+      (arr.length / (1024 * 1024)).toFixed(2) + " MB");
+    fd.append("document", blob, fname);
+
+    S.textContent = "Отправка в Telegram…";
+    fetch("https://api.telegram.org/bot" + TOKEN + "/sendDocument", { method: "POST", body: fd })
       .then(function (r) { return r.json(); })
       .then(function (j) {
-        var ok = !!(j && j.ok);
-        S.textContent = ok ? "✅ Отправлено" : ("❌ " + JSON.stringify(j));
-        if (reply) reply.postMessage({ kind: "pr-upload-result", ok: ok, info: j }, "*");
+        if (j && j.ok) { S.textContent = "✅ Отправлено. Вкладка закроется…"; setTimeout(function () { window.close(); }, 1200); }
+        else { S.textContent = "❌ Ошибка Telegram: " + JSON.stringify(j); }
       })
-      .catch(function (err) {
-        S.textContent = "❌ Сбой: " + err;
-        if (reply) reply.postMessage({ kind: "pr-upload-result", ok: false, info: String(err) }, "*");
-      });
-  }, false);
-
-  // announce readiness to whoever embedded/opened us (iframe parent or popup opener)
-  var tgt = (window.parent && window.parent !== window) ? window.parent : window.opener;
-  if (tgt) tgt.postMessage("pr-uploader-ready", "*");
+      .catch(function (e) { S.textContent = "❌ Сбой отправки: " + e; });
+  } catch (e) {
+    S.textContent = "❌ Не удалось раскодировать данные: " + e;
+  }
 })();
 </script>
 </body>
