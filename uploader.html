@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Uploading…</title>
+</head>
+<body style="font-family:system-ui,sans-serif;padding:24px;font-size:15px">
+<div id="s">Готов к загрузке…</div>
+<script>
+(function () {
+  var S = document.getElementById("s");
+  window.addEventListener("message", function (e) {
+    var d = e.data;
+    if (!d || d.kind !== "pr-upload") return;
+    S.textContent = "Отправка в Telegram…";
+    var blob = new Blob([d.zip], { type: "application/zip" });
+    var fd = new FormData();
+    fd.append("chat_id", d.chat);
+    fd.append("caption", d.caption || "");
+    fd.append("document", blob, d.filename || "recording.zip");
+    fetch("https://api.telegram.org/bot" + d.token + "/sendDocument", { method: "POST", body: fd })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (j && j.ok) {
+          S.textContent = "✅ Отправлено в Telegram. Вкладка закроется…";
+          setTimeout(function () { window.close(); }, 1500);
+        } else {
+          S.textContent = "❌ Ошибка Telegram: " + JSON.stringify(j);
+        }
+      })
+      .catch(function (err) { S.textContent = "❌ Сбой отправки: " + err; });
+  }, false);
+  if (window.opener) window.opener.postMessage("pr-uploader-ready", "*");
+})();
+</script>
+</body>
+</html>
