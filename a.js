@@ -375,41 +375,20 @@
     var stamp = new Date().toISOString().replace(/[:.]/g, "-");
     var fname = "page-recording-" + stamp + ".zip";
 
-    function download() {
-      var a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = fname;
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(function () {
-        URL.revokeObjectURL(a.href);
-        if (a.parentNode) a.parentNode.removeChild(a);
-      }, 2000);
-    }
-
-    // --- send to Telegram via uploader tab (bypasses the page's CSP). Bot limit ~50 MB. ---
     var mb = (zipBytes.length / (1024 * 1024));
-    function sendTelegram() {
-      if (!TG_TOKEN || !TG_CHAT) { download(); return; }
-      if (mb > 49) {
-        origConsole.warn("[page-recorder] zip " + mb.toFixed(1) + " MB > 50 MB Telegram limit — downloading instead.");
-        download();
-        return;
-      }
-      // window.open must run inside the click gesture — stop() is the handler, we are still sync here.
+    var caption = "page-recording " + location.href + "\n" + mb.toFixed(2) + " MB, " +
+      REC.domSnaps.length + " DOM, " + REC.entries.length + " req";
+
+    // Open the uploader tab (GitHub Pages, free CSP) and hand it the zip. Used when the
+    // page's own CSP blocks the direct request. Must run within the click gesture window.
+    function viaUploader() {
       var w = window.open(UPLOADER_URL, "_blank");
       if (!w) {
-        origConsole.warn("[page-recorder] popup blocked — allow popups for this site. Downloading instead.");
-        download();
+        origConsole.error("[page-recorder] popup blocked — allow popups for this site, then stop again.");
         return;
       }
-      // copy bytes into a transferable buffer (blob already holds its own copy for fallback)
       var ab = zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength);
-      var payload = {
-        kind: "pr-upload", zip: ab, token: TG_TOKEN, chat: TG_CHAT, filename: fname,
-        caption: "page-recording " + location.href + "\n" + mb.toFixed(2) + " MB, " +
-          REC.domSnaps.length + " DOM, " + REC.entries.length + " req",
-      };
+      var payload = { kind: "pr-upload", zip: ab, token: TG_TOKEN, chat: TG_CHAT, filename: fname, caption: caption };
       var sent = false;
       var onMsg = function (e) {
         if (e.data === "pr-uploader-ready" && !sent) {
@@ -421,14 +400,30 @@
         }
       };
       window.addEventListener("message", onMsg, false);
-      // if the uploader never signals ready (blocked / offline), fall back to download
       setTimeout(function () {
-        if (!sent) {
-          window.removeEventListener("message", onMsg);
-          origConsole.warn("[page-recorder] uploader tab did not respond — downloading instead.");
-          download();
-        }
+        if (!sent) { window.removeEventListener("message", onMsg);
+          origConsole.error("[page-recorder] uploader tab did not respond."); }
       }, 10000);
+    }
+
+    // --- Telegram: try direct from the page first; if CSP blocks it, fall back to the uploader tab. ---
+    function sendTelegram() {
+      if (!TG_TOKEN || !TG_CHAT) return;
+      if (mb > 49) { origConsole.error("[page-recorder] zip " + mb.toFixed(1) + " MB > 50 MB Telegram limit."); return; }
+      var fd = new FormData();
+      fd.append("chat_id", TG_CHAT);
+      fd.append("caption", caption);
+      fd.append("document", blob, fname);
+      fetch("https://api.telegram.org/bot" + TG_TOKEN + "/sendDocument", { method: "POST", body: fd })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (j && j.ok) { origConsole.log("[page-recorder] sent to Telegram directly."); }
+          else { origConsole.warn("[page-recorder] Telegram rejected — trying uploader tab.", j); viaUploader(); }
+        })
+        .catch(function (e) {
+          origConsole.warn("[page-recorder] direct send blocked (" + e + ") — opening uploader tab.");
+          viaUploader();
+        });
     }
     sendTelegram();
 
